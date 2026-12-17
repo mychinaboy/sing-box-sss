@@ -3,7 +3,7 @@
 # Sing-box (VLESS-Reality + Hysteria2) 二合一全功能一键管理脚本
 # 支持系统: Alpine Linux (OpenRC) / Debian / Ubuntu (systemd)
 # 新增: NAT 傻瓜式一键部署 (默认单端口 UDP 55555 + TCP 55556，其余默认最优)
-# 优化: 自动检测并安装 qrencode、强化系统依赖校验
+# 优化: 自动检测并安装 qrencode、Alpine gcompat/musl 兼容修复、强化依赖校验
 # ==============================================================================
 
 RED="\033[31m"
@@ -118,7 +118,7 @@ ensure_qrencode() {
     echo -e "${BLUE}[信息] 未检测到 qrencode，正在自动安装...${PLAIN}"
     if [[ "$OS" == "alpine" ]]; then
         apk update >/dev/null 2>&1 || true
-        apk add --no-cache libqrencode-tools >/dev/null 2>&1 || true
+        apk add --no-cache libqrencode-tools >/dev/null 2>&1 || apk add --no-cache qrencode >/dev/null 2>&1 || true
     else
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -y >/dev/null 2>&1 || true
@@ -141,7 +141,7 @@ install_deps() {
             echo -e "${RED}[错误] apk 索引更新失败，请检查网络或 /etc/apk/repositories。${PLAIN}"
             exit 1
         }
-        apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 iptables ip6tables >/dev/null 2>&1 || true
+        apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 iptables ip6tables gcompat libc6-compat >/dev/null 2>&1 ||         apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 iptables ip6tables gcompat >/dev/null 2>&1 || true
     else
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -y >/dev/null 2>&1 || {
@@ -182,6 +182,10 @@ EOF
 }
 
 install_singbox_core() {
+    if [[ "$OS" == "alpine" ]]; then
+        apk add --no-cache gcompat >/dev/null 2>&1 || true
+    fi
+
     echo -e "${BLUE}[信息] 正在获取 Sing-box 最新版本信息...${PLAIN}"
     LATEST_VER=$(curl -sL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | jq -r .tag_name 2>/dev/null | sed 's/^v//')
     if [[ -z "$LATEST_VER" || "$LATEST_VER" == "null" ]]; then
@@ -203,7 +207,26 @@ install_singbox_core() {
     mv /tmp/sing-box-${LATEST_VER}-linux-${SB_ARCH}/sing-box "$BIN_FILE"
     chmod +x "$BIN_FILE"
     rm -rf /tmp/sing-box*
-    echo -e "${GREEN}[成功] Sing-box v${LATEST_VER} 核心安装完成！${PLAIN}"
+
+    if ! "$BIN_FILE" version >/dev/null 2>&1; then
+        if [[ "$OS" == "alpine" ]]; then
+            echo -e "${YELLOW}[提示] 官方预编译包在 Alpine 下无法直接执行，正在尝试安装 Alpine 原生 sing-box 包...${PLAIN}"
+            apk add --no-cache sing-box >/dev/null 2>&1 || true
+            if [[ -x /usr/bin/sing-box ]] && /usr/bin/sing-box version >/dev/null 2>&1; then
+                cp -f /usr/bin/sing-box "$BIN_FILE"
+                chmod +x "$BIN_FILE"
+            fi
+        fi
+    fi
+
+    if ! "$BIN_FILE" version >/dev/null 2>&1; then
+        echo -e "${RED}[错误] Sing-box 二进制文件无法运行！请检查系统架构 (${SB_ARCH}) 或动态链接库 (gcompat)。${PLAIN}"
+        exit 1
+    fi
+
+    local installed_ver
+    installed_ver=$("$BIN_FILE" version 2>/dev/null | head -n 1)
+    echo -e "${GREEN}[成功] Sing-box 核心安装完成 (${installed_ver})！${PLAIN}"
 }
 
 get_default_iface() {
@@ -562,6 +585,19 @@ prompt_hy2_port_mode() {
     fi
 }
 
+generate_vless_credentials() {
+    UUID=$("$BIN_FILE" generate uuid 2>/dev/null)
+    KEY_PAIR=$("$BIN_FILE" generate reality-keypair 2>/dev/null)
+    PRIVATE_KEY=$(echo "$KEY_PAIR" | grep "PrivateKey" | awk '{print $2}')
+    PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
+    SHORT_ID=$(openssl rand -hex 8)
+
+    if [[ -z "$UUID" || -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+        echo -e "${RED}[错误] 生成 VLESS UUID 或 Reality 密钥对失败，请确认 Sing-box 可正常运行！${PLAIN}"
+        exit 1
+    fi
+}
+
 nat_quick_install() {
     clear
     echo -e "${BLUE}================================================================${PLAIN}"
@@ -587,11 +623,7 @@ nat_quick_install() {
 
     VLESS_PORT="$NAT_DEFAULT_VLESS_PORT"
     VLESS_SNI="$DEFAULT_VLESS_SNI"
-    UUID=$($BIN_FILE generate uuid)
-    KEY_PAIR=$($BIN_FILE generate reality-keypair)
-    PRIVATE_KEY=$(echo "$KEY_PAIR" | grep "PrivateKey" | awk '{print $2}')
-    PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
-    SHORT_ID=$(openssl rand -hex 8)
+    generate_vless_credentials
 
     HY2_PORT_MODE="single"
     HY2_PORT="$NAT_DEFAULT_HY2_PORT"
@@ -644,11 +676,7 @@ interactive_install() {
     read -p "2. 请输入 VLESS 伪装域名 (SNI) [默认: ${DEFAULT_VLESS_SNI}]: " VLESS_SNI
     [[ -z "$VLESS_SNI" ]] && VLESS_SNI="$DEFAULT_VLESS_SNI"
 
-    UUID=$($BIN_FILE generate uuid)
-    KEY_PAIR=$($BIN_FILE generate reality-keypair)
-    PRIVATE_KEY=$(echo "$KEY_PAIR" | grep "PrivateKey" | awk '{print $2}')
-    PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
-    SHORT_ID=$(openssl rand -hex 8)
+    generate_vless_credentials
 
     echo -e "\n${YELLOW}--- 第三步：配置 Hysteria 2 (默认优化参数 + 高强度密码 + 端口模式) ---${PLAIN}"
     HY2_SNI="$DEFAULT_HY2_SNI"
@@ -736,11 +764,7 @@ modify_params() {
                 show_nodes
                 ;;
             3)
-                UUID=$($BIN_FILE generate uuid)
-                KEY_PAIR=$($BIN_FILE generate reality-keypair)
-                PRIVATE_KEY=$(echo "$KEY_PAIR" | grep "PrivateKey" | awk '{print $2}')
-                PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
-                SHORT_ID=$(openssl rand -hex 8)
+                generate_vless_credentials
                 write_config_and_info
                 service_action restart
                 echo -e "${GREEN}[成功] 已重新生成 VLESS 身份与 Reality 密钥对并重启服务！${PLAIN}"
