@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Sing-box (VLESS-Reality + Hysteria2) 二合一全功能一键管理脚本
-# Hy2 默认优化参数: 8443端口 / bing.com伪装 / salamander混淆 / 支持端口跳跃或单端口
-# 支持: 一步步配置、修改参数、高强度密码、BBR、可选IPv6、域名、链接与二维码、快捷进入管理
+# 支持系统: Alpine Linux (OpenRC) / Debian / Ubuntu (systemd)
+# 新增: NAT 傻瓜式一键部署 (默认单端口 UDP 55555 + TCP 55556，其余默认最优)
 # ==============================================================================
 
 RED="\033[31m"
@@ -16,42 +16,60 @@ CONFIG_FILE="${CONFIG_DIR}/config.json"
 INFO_FILE="${CONFIG_DIR}/node_info.conf"
 BIN_FILE="/usr/local/bin/sing-box"
 SERVICE_FILE="/etc/systemd/system/sing-box.service"
+OPENRC_FILE="/etc/init.d/sing-box"
 SHORTCUT_BIN="/usr/local/bin/sb"
 ALT_SHORTCUT_BIN="/usr/local/bin/hy2v"
 
-# Hysteria2 默认优化参数
+# 默认优化参数
 DEFAULT_HY2_PORT=8443
 DEFAULT_HY2_SNI="bing.com"
+DEFAULT_VLESS_PORT=443
+DEFAULT_VLESS_SNI="www.microsoft.com"
 DEFAULT_UP_MBPS=100
 DEFAULT_DOWN_MBPS=500
 DEFAULT_HOP_START=20000
 DEFAULT_HOP_END=30000
 HIGH_SEC_PWD_LEN=32
 
+# NAT 傻瓜式默认单端口参数
+NAT_DEFAULT_HY2_PORT=55555
+NAT_DEFAULT_VLESS_PORT=55556
+
+INIT_SYS="unknown"
+OS="unknown"
+
 check_root() {
-    if [[ $EUID -ne 0 ]]; then
-        echo -e "${RED}[错误] 请使用 root 用户运行此脚本！(执行 sudo -i 切换)${PLAIN}"
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo -e "${RED}[错误] 请使用 root 用户运行此脚本！(Alpine 可用 su - 或 doas，Debian/Ubuntu 可用 sudo -i)${PLAIN}"
         exit 1
     fi
 }
 
 check_sys() {
     if [[ -f /etc/os-release ]]; then
-        source /etc/os-release
-        OS=$ID
+        . /etc/os-release
+        OS="${ID:-unknown}"
     else
         echo -e "${RED}[错误] 无法识别的操作系统！${PLAIN}"
         exit 1
     fi
 
-    if [[ "$OS" != "ubuntu" && "$OS" != "debian" ]]; then
-        echo -e "${YELLOW}[警告] 本脚本主要针对 Ubuntu/Debian 优化，当前系统为 $OS，可能存在兼容性问题。${PLAIN}"
+    if [[ "$OS" == "alpine" ]]; then
+        INIT_SYS="openrc"
+    elif command -v systemctl >/dev/null 2>&1; then
+        INIT_SYS="systemd"
+    else
+        INIT_SYS="other"
+    fi
+
+    if [[ "$OS" != "ubuntu" && "$OS" != "debian" && "$OS" != "alpine" ]]; then
+        echo -e "${YELLOW}[警告] 当前系统为 $OS，本脚本重点适配 Alpine / Debian / Ubuntu。${PLAIN}"
     fi
 
     ARCH=$(uname -m)
-    case $ARCH in
-        x86_64)  SB_ARCH="amd64" ;;
-        aarch64) SB_ARCH="arm64" ;;
+    case "$ARCH" in
+        x86_64|amd64)  SB_ARCH="amd64" ;;
+        aarch64|arm64) SB_ARCH="arm64" ;;
         *)
             echo -e "${RED}[错误] 不支持的 CPU 架构: $ARCH${PLAIN}"
             exit 1
@@ -76,34 +94,47 @@ generate_strong_password() {
 }
 
 install_deps() {
-    echo -e "${BLUE}[信息] 正在更新软件源并安装必要依赖...${PLAIN}"
-    apt-get update -y >/dev/null 2>&1
-    apt-get install -y curl wget tar jq openssl iptables iptables-persistent netfilter-persistent qrencode >/dev/null 2>&1
+    echo -e "${BLUE}[信息] 正在安装必要依赖 (${OS})...${PLAIN}"
+    if [[ "$OS" == "alpine" ]]; then
+        apk update >/dev/null 2>&1
+        apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 libqrencode >/dev/null 2>&1
+        if ! command -v qrencode >/dev/null 2>&1; then
+            apk add --no-cache qrencode >/dev/null 2>&1 || true
+        fi
+    else
+        apt-get update -y >/dev/null 2>&1
+        apt-get install -y curl wget tar jq openssl ca-certificates iptables iptables-persistent netfilter-persistent qrencode >/dev/null 2>&1 || \
+        apt-get install -y curl wget tar jq openssl ca-certificates qrencode >/dev/null 2>&1
+    fi
 }
 
 enable_bbr() {
     echo -e "${BLUE}[信息] 正在配置系统 BBR 拥塞控制算法...${PLAIN}"
-    if lsmod | grep -q bbr && [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "bbr" ]]; then
-        echo -e "${GREEN}[成功] BBR 已经处于开启状态！${PLAIN}"
+    if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "bbr" ]]; then
+        echo -e "${GREEN}[成功] BBR 已经处于开启状态 (fq + bbr)！${PLAIN}"
         return
     fi
 
-    sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
-    sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
-    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-    sysctl -p >/dev/null 2>&1
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    mkdir -p /etc/sysctl.d /etc/modules-load.d
+    cat > /etc/sysctl.d/99-bbr.conf <<EOF
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+    echo "tcp_bbr" > /etc/modules-load.d/bbr.conf 2>/dev/null || true
 
-    if [[ $(sysctl -n net.ipv4.tcp_congestion_control) == "bbr" ]]; then
-        echo -e "${GREEN}[成功] BBR 加速已成功开启！${PLAIN}"
+    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1
+
+    if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == "bbr" ]]; then
+        echo -e "${GREEN}[成功] BBR 加速已成功开启 (fq + bbr)！${PLAIN}"
     else
-        echo -e "${RED}[失败] BBR 开启失败，可能是由于 OpenVZ/LXC 虚拟化内核限制。${PLAIN}"
+        echo -e "${YELLOW}[提示] 当前内核或容器环境不支持修改 BBR (可能是 LXC/OpenVZ 或旧内核)，已跳过。${PLAIN}"
     fi
 }
 
 install_singbox_core() {
     echo -e "${BLUE}[信息] 正在获取 Sing-box 最新版本信息...${PLAIN}"
-    LATEST_VER=$(curl -sL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | jq -r .tag_name | sed 's/^v//')
+    LATEST_VER=$(curl -sL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" | jq -r .tag_name 2>/dev/null | sed 's/^v//')
     if [[ -z "$LATEST_VER" || "$LATEST_VER" == "null" ]]; then
         LATEST_VER="1.10.1"
         echo -e "${YELLOW}[警告] 获取最新版本号失败，将使用备用稳定版本 v${LATEST_VER}${PLAIN}"
@@ -127,10 +158,12 @@ install_singbox_core() {
 }
 
 get_default_iface() {
-    local iface
-    iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
-    if [[ -z "$iface" ]]; then
-        iface=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+    local iface=""
+    if command -v ip >/dev/null 2>&1; then
+        iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+        if [[ -z "$iface" ]]; then
+            iface=$(ip -6 route get 2001:4860:4860::8888 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
+        fi
     fi
     [[ -z "$iface" ]] && iface="eth0"
     echo "$iface"
@@ -143,10 +176,12 @@ remove_hopping_rule() {
     local iface
     iface=$(get_default_iface)
 
-    if [[ -n "$target_port" && -n "$start_p" && -n "$end_p" ]]; then
+    if [[ -n "$target_port" && -n "$start_p" && -n "$end_p" ]] && command -v iptables >/dev/null 2>&1; then
         while iptables -t nat -D PREROUTING -i "$iface" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "$target_port" 2>/dev/null; do :; done
-        while ip6tables -t nat -D PREROUTING -i "$iface" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "$target_port" 2>/dev/null; do :; done
-        netfilter-persistent save >/dev/null 2>&1
+        if command -v ip6tables >/dev/null 2>&1; then
+            while ip6tables -t nat -D PREROUTING -i "$iface" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "$target_port" 2>/dev/null; do :; done
+        fi
+        command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
     fi
 }
 
@@ -157,12 +192,19 @@ setup_port_hopping() {
     local iface
     iface=$(get_default_iface)
 
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo -e "${YELLOW}[提示] 未检测到 iptables，跳过端口跳跃防火墙规则配置。${PLAIN}"
+        return
+    fi
+
     remove_hopping_rule "$hy2_port" "$hop_start" "$hop_end"
 
     iptables -t nat -A PREROUTING -i "$iface" -p udp --dport "${hop_start}:${hop_end}" -j REDIRECT --to-ports "$hy2_port"
-    ip6tables -t nat -A PREROUTING -i "$iface" -p udp --dport "${hop_start}:${hop_end}" -j REDIRECT --to-ports "$hy2_port" 2>/dev/null
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -t nat -A PREROUTING -i "$iface" -p udp --dport "${hop_start}:${hop_end}" -j REDIRECT --to-ports "$hy2_port" 2>/dev/null || true
+    fi
 
-    netfilter-persistent save >/dev/null 2>&1
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
     echo -e "${GREEN}[成功] Hy2 已启用 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${hy2_port})，网卡: ${iface}${PLAIN}"
 }
 
@@ -178,7 +220,7 @@ apply_hy2_port_mode() {
     if [[ "$HY2_PORT_MODE" == "single" ]]; then
         HOP_START=""
         HOP_END=""
-        echo -e "${GREEN}[成功] Hy2 已配置为单端口模式 (UDP ${HY2_PORT})，已清理端口跳跃规则。${PLAIN}"
+        echo -e "${GREEN}[成功] Hy2 已配置为单端口模式 (UDP ${HY2_PORT})。${PLAIN}"
     else
         HY2_PORT="${HY2_PORT:-$DEFAULT_HY2_PORT}"
         HOP_START="${HOP_START:-$DEFAULT_HOP_START}"
@@ -189,7 +231,7 @@ apply_hy2_port_mode() {
 
 clean_port_hopping() {
     if [[ -f "$INFO_FILE" ]]; then
-        source "$INFO_FILE"
+        . "$INFO_FILE"
         remove_hopping_rule "$HY2_PORT" "$HOP_START" "$HOP_END"
     fi
 }
@@ -297,6 +339,7 @@ write_config_and_info() {
 EOF
 
     cat > "$INFO_FILE" <<EOF
+DEPLOY_MODE="${DEPLOY_MODE:-standard}"
 SERVER_IP4="${SERVER_IP4}"
 SERVER_IP6="${SERVER_IP6}"
 CUSTOM_DOMAIN="${CUSTOM_DOMAIN}"
@@ -321,17 +364,43 @@ EOF
 }
 
 install_shortcuts() {
-    local src_script
-    src_script=$(readlink -f "$0" 2>/dev/null)
-    if [[ -n "$src_script" && -f "$src_script" ]]; then
-        cp -f "$src_script" "$SHORTCUT_BIN" 2>/dev/null
-        cp -f "$src_script" "$ALT_SHORTCUT_BIN" 2>/dev/null
+    local src_script=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        src_script=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
+    elif [[ -f "$0" ]]; then
+        src_script=$(readlink -f "$0" 2>/dev/null || echo "$0")
     fi
-    chmod +x "$SHORTCUT_BIN" "$ALT_SHORTCUT_BIN" 2>/dev/null
+
+    if [[ -n "$src_script" && -f "$src_script" ]]; then
+        cp -f "$src_script" "$SHORTCUT_BIN" 2>/dev/null || true
+        cp -f "$src_script" "$ALT_SHORTCUT_BIN" 2>/dev/null || true
+    fi
+    chmod +x "$SHORTCUT_BIN" "$ALT_SHORTCUT_BIN" 2>/dev/null || true
 }
 
 ensure_service_and_shortcut() {
-    cat > "$SERVICE_FILE" <<EOF
+    if [[ "$INIT_SYS" == "openrc" ]]; then
+        cat > "$OPENRC_FILE" <<EOF
+#!/sbin/openrc-run
+
+name="sing-box"
+description="Sing-box Service"
+command="${BIN_FILE}"
+command_args="run -c ${CONFIG_FILE}"
+command_background="yes"
+pidfile="/run/\${RC_SVCNAME}.pid"
+output_log="/var/log/sing-box.log"
+error_log="/var/log/sing-box.log"
+
+depend() {
+    need net
+    after firewall
+}
+EOF
+        chmod +x "$OPENRC_FILE"
+        rc-update add sing-box default >/dev/null 2>&1 || true
+    else
+        cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Sing-box Service
 Documentation=https://sing-box.sagernet.org
@@ -351,18 +420,40 @@ LimitNOFILE=infinity
 [Install]
 WantedBy=multi-user.target
 EOF
+        systemctl daemon-reload
+        systemctl enable sing-box >/dev/null 2>&1 || true
+    fi
 
-    systemctl daemon-reload
-    systemctl enable sing-box >/dev/null 2>&1
     install_shortcuts
 }
 
-choose_connect_addr() {
-    SERVER_IP4=$(curl -s4m8 ip.sb || curl -s4m8 ifconfig.me || true)
-    SERVER_IP6=$(curl -s6m8 ip.sb || curl -s6m8 ifconfig.me || true)
+service_action() {
+    local act="$1"
+    if [[ "$INIT_SYS" == "openrc" ]]; then
+        rc-service sing-box "$act"
+    else
+        systemctl "$act" sing-box
+    fi
+}
 
-    echo -e "  检测到 IPv4 : ${SERVER_IP4:-无}"
-    echo -e "  检测到 IPv6 : ${SERVER_IP6:-无}"
+service_is_active() {
+    if [[ "$INIT_SYS" == "openrc" ]]; then
+        rc-service sing-box status >/dev/null 2>&1
+    else
+        systemctl is-active --quiet sing-box 2>/dev/null
+    fi
+}
+
+detect_public_ips() {
+    SERVER_IP4=$(curl -s4m8 ip.sb 2>/dev/null || curl -s4m8 ifconfig.me 2>/dev/null || true)
+    SERVER_IP6=$(curl -s6m8 ip.sb 2>/dev/null || curl -s6m8 ifconfig.me 2>/dev/null || true)
+}
+
+choose_connect_addr() {
+    detect_public_ips
+
+    echo -e "  检测到公网 IPv4 : ${SERVER_IP4:-无}"
+    echo -e "  检测到公网 IPv6 : ${SERVER_IP6:-无}"
     read -p "  是否使用自定义域名作为节点连接地址? (留空则使用 IP) [默认: 留空]: " CUSTOM_DOMAIN
 
     if [[ -n "$CUSTOM_DOMAIN" ]]; then
@@ -412,6 +503,67 @@ prompt_hy2_port_mode() {
     fi
 }
 
+# NAT 傻瓜式一键部署（单端口默认 UDP 55555，TCP 55556，其余默认最优）
+nat_quick_install() {
+    clear
+    echo -e "${BLUE}================================================================${PLAIN}"
+    echo -e "${GREEN}      NAT 傻瓜式一键部署 (单端口 UDP ${NAT_DEFAULT_HY2_PORT} / TCP ${NAT_DEFAULT_VLESS_PORT})      ${PLAIN}"
+    echo -e "${BLUE}================================================================${PLAIN}"
+
+    install_deps
+    install_singbox_core
+    detect_public_ips
+
+    DEPLOY_MODE="nat"
+    CUSTOM_DOMAIN=""
+    if [[ -n "$SERVER_IP4" ]]; then
+        CONNECT_ADDR="$SERVER_IP4"
+        ADDR_TYPE="NAT 公网 IPv4 (${SERVER_IP4})"
+    elif [[ -n "$SERVER_IP6" ]]; then
+        CONNECT_ADDR="$SERVER_IP6"
+        ADDR_TYPE="NAT 公网 IPv6 (${SERVER_IP6})"
+    else
+        CONNECT_ADDR="127.0.0.1"
+        ADDR_TYPE="未检测到公网 IP (请稍后在修改参数中设置)"
+    fi
+
+    VLESS_PORT="$NAT_DEFAULT_VLESS_PORT"
+    VLESS_SNI="$DEFAULT_VLESS_SNI"
+    UUID=$($BIN_FILE generate uuid)
+    KEY_PAIR=$($BIN_FILE generate reality-keypair)
+    PRIVATE_KEY=$(echo "$KEY_PAIR" | grep "PrivateKey" | awk '{print $2}')
+    PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
+    SHORT_ID=$(openssl rand -hex 8)
+
+    HY2_PORT_MODE="single"
+    HY2_PORT="$NAT_DEFAULT_HY2_PORT"
+    HY2_SNI="$DEFAULT_HY2_SNI"
+    HY2_PWD=$(generate_strong_password "$HIGH_SEC_PWD_LEN")
+    HY2_OBFS=$(generate_strong_password "$HIGH_SEC_PWD_LEN")
+    UP_MBPS="$DEFAULT_UP_MBPS"
+    DOWN_MBPS="$DEFAULT_DOWN_MBPS"
+    HOP_START=""
+    HOP_END=""
+
+    remove_hopping_rule "$DEFAULT_HY2_PORT" "$DEFAULT_HOP_START" "$DEFAULT_HOP_END"
+
+    enable_bbr
+    write_config_and_info
+    ensure_service_and_shortcut
+    service_action restart
+
+    sleep 2
+    if service_is_active; then
+        echo -e "\n${GREEN}================================================================${PLAIN}"
+        echo -e "${GREEN}   恭喜！NAT 傻瓜式一键部署完成 (UDP ${HY2_PORT} / TCP ${VLESS_PORT})！    ${PLAIN}"
+        echo -e "${GREEN}   随时输入 ${YELLOW}sb${GREEN} 或 ${YELLOW}hy2v${GREEN} 即可直接进入管理面板！                 ${PLAIN}"
+        echo -e "${GREEN}================================================================${PLAIN}"
+        show_nodes
+    else
+        echo -e "${RED}[错误] Sing-box 启动失败！请检查日志。${PLAIN}"
+    fi
+}
+
 interactive_install() {
     clear
     echo -e "${BLUE}================================================================${PLAIN}"
@@ -422,15 +574,17 @@ interactive_install() {
     install_singbox_core
     mkdir -p "$CONFIG_DIR"
 
+    DEPLOY_MODE="standard"
+
     echo -e "\n${YELLOW}--- 第一步：连接地址选择 (域名 / IPv4 / 可选 IPv6) ---${PLAIN}"
     choose_connect_addr
 
     echo -e "\n${YELLOW}--- 第二步：配置 VLESS Reality (TCP) ---${PLAIN}"
-    read -p "1. 请输入 VLESS Reality 监听端口 [默认: 443]: " VLESS_PORT
-    [[ -z "$VLESS_PORT" ]] && VLESS_PORT=443
+    read -p "1. 请输入 VLESS Reality 监听端口 [默认: ${DEFAULT_VLESS_PORT}]: " VLESS_PORT
+    [[ -z "$VLESS_PORT" ]] && VLESS_PORT="$DEFAULT_VLESS_PORT"
 
-    read -p "2. 请输入 VLESS 伪装域名 (SNI) [默认: www.microsoft.com]: " VLESS_SNI
-    [[ -z "$VLESS_SNI" ]] && VLESS_SNI="www.microsoft.com"
+    read -p "2. 请输入 VLESS 伪装域名 (SNI) [默认: ${DEFAULT_VLESS_SNI}]: " VLESS_SNI
+    [[ -z "$VLESS_SNI" ]] && VLESS_SNI="$DEFAULT_VLESS_SNI"
 
     UUID=$($BIN_FILE generate uuid)
     KEY_PAIR=$($BIN_FILE generate reality-keypair)
@@ -460,27 +614,27 @@ interactive_install() {
 
     write_config_and_info
     ensure_service_and_shortcut
-    systemctl restart sing-box
+    service_action restart
 
     sleep 2
-    if systemctl is-active --quiet sing-box; then
+    if service_is_active; then
         echo -e "\n${GREEN}================================================================${PLAIN}"
         echo -e "${GREEN}   恭喜！Sing-box (VLESS Reality + Hysteria2) 部署成功！        ${PLAIN}"
         echo -e "${GREEN}   随时输入 ${YELLOW}sb${GREEN} 或 ${YELLOW}hy2v${GREEN} 即可直接呼出管理面板！                 ${PLAIN}"
         echo -e "${GREEN}================================================================${PLAIN}"
         show_nodes
     else
-        echo -e "${RED}[错误] Sing-box 启动失败！请执行 journalctl -u sing-box -e 查看日志。${PLAIN}"
+        echo -e "${RED}[错误] Sing-box 启动失败！请执行查看日志排查。${PLAIN}"
     fi
 }
 
 modify_params() {
     if [[ ! -f "$INFO_FILE" || ! -x "$BIN_FILE" ]]; then
-        echo -e "${RED}[错误] 未检测到已安装的节点配置，请先执行选项 1 安装！${PLAIN}"
+        echo -e "${RED}[错误] 未检测到已安装的节点配置，请先执行安装！${PLAIN}"
         return
     fi
 
-    source "$INFO_FILE"
+    . "$INFO_FILE"
     HY2_PORT_MODE="${HY2_PORT_MODE:-hopping}"
     HY2_PORT="${HY2_PORT:-$DEFAULT_HY2_PORT}"
     HY2_SNI="${HY2_SNI:-$DEFAULT_HY2_SNI}"
@@ -509,7 +663,7 @@ modify_params() {
             1)
                 choose_connect_addr
                 write_config_and_info
-                systemctl restart sing-box
+                service_action restart
                 echo -e "${GREEN}[成功] 连接地址已更新并重启服务！${PLAIN}"
                 show_nodes
                 ;;
@@ -519,7 +673,7 @@ modify_params() {
                 read -p "请输入新的 VLESS 伪装域名 SNI [当前: ${VLESS_SNI}]: " NEW_V_SNI
                 [[ -n "$NEW_V_SNI" ]] && VLESS_SNI="$NEW_V_SNI"
                 write_config_and_info
-                systemctl restart sing-box
+                service_action restart
                 echo -e "${GREEN}[成功] VLESS 参数已更新并重启服务！${PLAIN}"
                 show_nodes
                 ;;
@@ -530,7 +684,7 @@ modify_params() {
                 PUBLIC_KEY=$(echo "$KEY_PAIR" | grep "PublicKey" | awk '{print $2}')
                 SHORT_ID=$(openssl rand -hex 8)
                 write_config_and_info
-                systemctl restart sing-box
+                service_action restart
                 echo -e "${GREEN}[成功] 已重新生成 VLESS 身份与 Reality 密钥对并重启服务！${PLAIN}"
                 show_nodes
                 ;;
@@ -541,7 +695,7 @@ modify_params() {
                 prompt_hy2_port_mode "$HY2_PORT_MODE"
                 apply_hy2_port_mode "$OLD_P" "$OLD_S" "$OLD_E"
                 write_config_and_info
-                systemctl restart sing-box
+                service_action restart
                 echo -e "${GREEN}[成功] Hy2 端口模式已更新并重启服务！${PLAIN}"
                 show_nodes
                 ;;
@@ -559,7 +713,7 @@ modify_params() {
                 read -p "请输入新的下载带宽 Mbps [当前: ${DOWN_MBPS}]: " NEW_DOWN
                 [[ -n "$NEW_DOWN" ]] && DOWN_MBPS="$NEW_DOWN"
                 write_config_and_info
-                systemctl restart sing-box
+                service_action restart
                 echo -e "${GREEN}[成功] Hysteria 2 参数已更新并重启服务！${PLAIN}"
                 show_nodes
                 ;;
@@ -581,7 +735,7 @@ show_nodes() {
         echo -e "${RED}[错误] 未找到节点配置信息，请先执行安装！${PLAIN}"
         return
     fi
-    source "$INFO_FILE"
+    . "$INFO_FILE"
 
     HOST_FMT=$(format_host "$CONNECT_ADDR")
 
@@ -598,6 +752,7 @@ show_nodes() {
     HY2_LINK="hysteria2://${HY2_PWD}@${HOST_FMT}:${HY2_PORT_STR}?obfs=salamander&obfs-password=${HY2_OBFS}&sni=${HY2_SNI}&insecure=1#Hysteria2"
 
     echo -e "\n${BLUE}==================== 节点详细配置信息 ====================${PLAIN}"
+    echo -e "${YELLOW}系统 / 服务 :${PLAIN} ${OS} (${INIT_SYS})"
     echo -e "${YELLOW}连接地址类型:${PLAIN} ${ADDR_TYPE}"
     echo -e "${YELLOW}IPv4 / IPv6 :${PLAIN} ${SERVER_IP4:-无} / ${SERVER_IP6:-无}"
     echo -e "${YELLOW}BBR 状态    :${PLAIN} $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')"
@@ -634,20 +789,32 @@ show_nodes() {
 }
 
 check_status() {
-    echo -e "${BLUE}--- Sing-box 运行状态 ---${PLAIN}"
-    systemctl status sing-box --no-pager -l | head -n 15
-    echo -e "\n${BLUE}--- 最近 15 条运行日志 ---${PLAIN}"
-    journalctl -u sing-box -n 15 --no-pager
+    echo -e "${BLUE}--- Sing-box 运行状态 (${INIT_SYS}) ---${PLAIN}"
+    if [[ "$INIT_SYS" == "openrc" ]]; then
+        rc-service sing-box status || true
+        echo -e "\n${BLUE}--- 最近 15 条运行日志 ---${PLAIN}"
+        tail -n 15 /var/log/sing-box.log 2>/dev/null || echo "暂无日志文件"
+    else
+        systemctl status sing-box --no-pager -l 2>/dev/null | head -n 15 || true
+        echo -e "\n${BLUE}--- 最近 15 条运行日志 ---${PLAIN}"
+        journalctl -u sing-box -n 15 --no-pager 2>/dev/null || true
+    fi
 }
 
 uninstall_all() {
-    read -p "确定要彻底卸载 Sing-box 并清理所有配置与端口跳跃规则吗？[y/N]: " CONFIRM
+    read -p "确定要彻底卸载 Sing-box 并清理所有配置与规则吗？[y/N]: " CONFIRM
     if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        systemctl stop sing-box 2>/dev/null
-        systemctl disable sing-box 2>/dev/null
+        service_action stop 2>/dev/null || true
+        if [[ "$INIT_SYS" == "openrc" ]]; then
+            rc-update del sing-box default 2>/dev/null || true
+            rm -f "$OPENRC_FILE" /var/log/sing-box.log
+        else
+            systemctl disable sing-box 2>/dev/null || true
+            rm -f "$SERVICE_FILE"
+            systemctl daemon-reload 2>/dev/null || true
+        fi
         clean_port_hopping
-        rm -rf "$CONFIG_DIR" "$BIN_FILE" "$SERVICE_FILE" "$SHORTCUT_BIN" "$ALT_SHORTCUT_BIN"
-        systemctl daemon-reload
+        rm -rf "$CONFIG_DIR" "$BIN_FILE" "$SHORTCUT_BIN" "$ALT_SHORTCUT_BIN" /etc/sysctl.d/99-bbr.conf
         echo -e "${GREEN}[成功] Sing-box 及所有相关配置已彻底清除！${PLAIN}"
     else
         echo -e "${YELLOW}[取消] 已取消卸载操作。${PLAIN}"
@@ -662,35 +829,37 @@ main_menu() {
         echo -e "\n${BLUE}================================================================${PLAIN}"
         echo -e "${GREEN}   Sing-box (VLESS-Reality + Hysteria2) 中文管理面板 [sb/hy2v]  ${PLAIN}"
         echo -e "${BLUE}================================================================${PLAIN}"
-        if systemctl is-active --quiet sing-box; then
-            echo -e " 当前运行状态: ${GREEN}运行中 (Running)${PLAIN}"
+        if service_is_active; then
+            echo -e " 当前运行状态: ${GREEN}运行中 (Running)${PLAIN} | 系统: ${OS} (${INIT_SYS})"
         else
-            echo -e " 当前运行状态: ${RED}未运行 (Stopped)${PLAIN}"
+            echo -e " 当前运行状态: ${RED}未运行 (Stopped)${PLAIN} | 系统: ${OS} (${INIT_SYS})"
         fi
         echo -e "----------------------------------------------------------------"
-        echo -e "  ${GREEN}1.${PLAIN} 一步步安装 / 重新安装节点 (VLESS Reality + Hy2)"
-        echo -e "  ${GREEN}2.${PLAIN} 查看节点配置信息、分享链接与二维码"
-        echo -e "  ${GREEN}3.${PLAIN} 修改节点参数 (地址 / VLESS / Hy2 / BBR)"
-        echo -e "  ${GREEN}4.${PLAIN} 重启 Sing-box 服务"
-        echo -e "  ${GREEN}5.${PLAIN} 停止 Sing-box 服务"
-        echo -e "  ${GREEN}6.${PLAIN} 查看运行状态与实时日志"
-        echo -e "  ${GREEN}7.${PLAIN} 更新 Sing-box 核心到最新版本"
-        echo -e "  ${GREEN}8.${PLAIN} 彻底卸载并清理所有规则"
+        echo -e "  ${GREEN}1.${PLAIN} NAT 傻瓜式一键部署 (单端口 UDP 55555 / TCP 55556)"
+        echo -e "  ${GREEN}2.${PLAIN} 一步步自定义安装 / 重新安装节点"
+        echo -e "  ${GREEN}3.${PLAIN} 查看节点配置信息、分享链接与二维码"
+        echo -e "  ${GREEN}4.${PLAIN} 修改节点参数 (地址 / VLESS / Hy2 / BBR)"
+        echo -e "  ${GREEN}5.${PLAIN} 重启 Sing-box 服务"
+        echo -e "  ${GREEN}6.${PLAIN} 停止 Sing-box 服务"
+        echo -e "  ${GREEN}7.${PLAIN} 查看运行状态与实时日志"
+        echo -e "  ${GREEN}8.${PLAIN} 更新 Sing-box 核心到最新版本"
+        echo -e "  ${GREEN}9.${PLAIN} 彻底卸载并清理所有规则"
         echo -e "  ${GREEN}0.${PLAIN} 退出管理面板"
         echo -e "${BLUE}================================================================${PLAIN}"
-        read -p "请输入选项 [0-8]: " CHOICE
+        read -p "请输入选项 [0-9]: " CHOICE
 
         case "$CHOICE" in
-            1) interactive_install ;;
-            2) show_nodes ;;
-            3) modify_params ;;
-            4) systemctl restart sing-box && echo -e "${GREEN}[成功] 服务已重启！${PLAIN}" ;;
-            5) systemctl stop sing-box && echo -e "${YELLOW}[信息] 服务已停止！${PLAIN}" ;;
-            6) check_status ;;
-            7) install_singbox_core && systemctl restart sing-box ;;
-            8) uninstall_all && exit 0 ;;
+            1) nat_quick_install ;;
+            2) interactive_install ;;
+            3) show_nodes ;;
+            4) modify_params ;;
+            5) service_action restart && echo -e "${GREEN}[成功] 服务已重启！${PLAIN}" ;;
+            6) service_action stop && echo -e "${YELLOW}[信息] 服务已停止！${PLAIN}" ;;
+            7) check_status ;;
+            8) install_singbox_core && service_action restart ;;
+            9) uninstall_all && exit 0 ;;
             0) exit 0 ;;
-            *) echo -e "${RED}[错误] 请输入有效的数字选项 (0-8)！${PLAIN}" ;;
+            *) echo -e "${RED}[错误] 请输入有效的数字选项 (0-9)！${PLAIN}" ;;
         esac
     done
 }
@@ -698,6 +867,11 @@ main_menu() {
 case "${1:-menu}" in
     menu|"")
         main_menu
+        ;;
+    nat|quick)
+        check_root
+        check_sys
+        nat_quick_install
         ;;
     info|show|link|qr)
         check_root
@@ -712,7 +886,7 @@ case "${1:-menu}" in
     restart)
         check_root
         check_sys
-        systemctl restart sing-box && echo -e "${GREEN}[成功] Sing-box 服务已重启！${PLAIN}"
+        service_action restart && echo -e "${GREEN}[成功] Sing-box 服务已重启！${PLAIN}"
         ;;
     *)
         main_menu
