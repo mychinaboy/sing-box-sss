@@ -17,7 +17,7 @@
 ## 一键启动
 
 ```bash
-wget -O /usr/local/bin/sb https://raw.githubusercontent.com/你的GitHub用户名/sing-box-sss/main/install.sh && chmod +x /usr/local/bin/sb && sb
+wget -O /usr/local/bin/sb https://raw.githubusercontent.com/mychinaboy/sing-box-sss/main/install.sh && chmod +x /usr/local/bin/sb && sb
 ```
 
 ## 快捷命令
