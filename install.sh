@@ -3,6 +3,7 @@
 # Sing-box (VLESS-Reality + Hysteria2) 二合一全功能一键管理脚本
 # 支持系统: Alpine Linux (OpenRC) / Debian / Ubuntu (systemd)
 # 新增: NAT 傻瓜式一键部署 (默认单端口 UDP 55555 + TCP 55556，其余默认最优)
+# 优化: 自动检测并安装 qrencode、强化系统依赖校验
 # ==============================================================================
 
 RED="\033[31m"
@@ -93,19 +94,67 @@ generate_strong_password() {
     echo "$pwd"
 }
 
+verify_core_deps() {
+    local missing=()
+    local cmd
+    for cmd in curl wget tar jq openssl ip; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            missing+=("$cmd")
+        fi
+    done
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo -e "${RED}[错误] 以下核心依赖安装或检测失败: ${missing[*]}${PLAIN}"
+        echo -e "${YELLOW}[提示] 请检查软件源配置或网络连接后重试。${PLAIN}"
+        exit 1
+    fi
+}
+
+ensure_qrencode() {
+    if command -v qrencode >/dev/null 2>&1; then
+        return 0
+    fi
+
+    echo -e "${BLUE}[信息] 未检测到 qrencode，正在自动安装...${PLAIN}"
+    if [[ "$OS" == "alpine" ]]; then
+        apk update >/dev/null 2>&1 || true
+        apk add --no-cache libqrencode-tools >/dev/null 2>&1 || true
+    else
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y >/dev/null 2>&1 || true
+        apt-get install -y -q qrencode >/dev/null 2>&1 || true
+    fi
+
+    if command -v qrencode >/dev/null 2>&1; then
+        echo -e "${GREEN}[成功] qrencode 安装完成！${PLAIN}"
+        return 0
+    else
+        echo -e "${YELLOW}[提示] qrencode 自动安装失败，请检查软件源或网络；可先复制上方分享链接使用。${PLAIN}"
+        return 1
+    fi
+}
+
 install_deps() {
     echo -e "${BLUE}[信息] 正在安装必要依赖 (${OS})...${PLAIN}"
     if [[ "$OS" == "alpine" ]]; then
-        apk update >/dev/null 2>&1
-        apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 libqrencode >/dev/null 2>&1
-        if ! command -v qrencode >/dev/null 2>&1; then
-            apk add --no-cache qrencode >/dev/null 2>&1 || true
-        fi
+        apk update >/dev/null 2>&1 || {
+            echo -e "${RED}[错误] apk 索引更新失败，请检查网络或 /etc/apk/repositories。${PLAIN}"
+            exit 1
+        }
+        apk add --no-cache bash curl wget tar jq openssl ca-certificates iproute2 iptables ip6tables >/dev/null 2>&1 || true
     else
-        apt-get update -y >/dev/null 2>&1
-        apt-get install -y curl wget tar jq openssl ca-certificates iptables iptables-persistent netfilter-persistent qrencode >/dev/null 2>&1 || \
-        apt-get install -y curl wget tar jq openssl ca-certificates qrencode >/dev/null 2>&1
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y >/dev/null 2>&1 || {
+            echo -e "${RED}[错误] apt 索引更新失败，请检查软件源或网络连接。${PLAIN}"
+            exit 1
+        }
+        apt-get install -y -q curl wget tar jq openssl ca-certificates iproute2 >/dev/null 2>&1 || true
+        apt-get install -y -q iptables iptables-persistent netfilter-persistent >/dev/null 2>&1 ||         apt-get install -y -q iptables >/dev/null 2>&1 || true
     fi
+
+    verify_core_deps
+    ensure_qrencode || true
+    echo -e "${GREEN}[成功] 系统依赖检查与安装流程已完成。${PLAIN}"
 }
 
 enable_bbr() {
@@ -249,11 +298,21 @@ print_qr() {
     local label="$1"
     local uri="$2"
     echo -e "\n${YELLOW}>>> ${label} 二维码:${PLAIN}"
-    if command -v qrencode >/dev/null 2>&1; then
-        qrencode -t ANSIUTF8 "$uri"
-    else
-        echo -e "${RED}[提示] 未检测到 qrencode，无法显示二维码。${PLAIN}"
+
+    ensure_qrencode || return
+
+    local cols=80
+    if command -v tput >/dev/null 2>&1; then
+        cols=$(tput cols 2>/dev/null || echo 80)
     fi
+
+    if [[ "$cols" -lt 60 ]]; then
+        echo -e "${YELLOW}[提示] 当前终端宽度仅 ${cols} 列（建议 >= 60 列），过窄可能导致二维码折行无法扫码；若无法识别请放大终端或直接复制链接。${PLAIN}"
+    fi
+
+    qrencode -t ANSIUTF8 -m 1 "$uri" 2>/dev/null || qrencode -t ANSI "$uri" 2>/dev/null || {
+        echo -e "${YELLOW}[提示] 二维码输出失败，请直接复制上方分享链接使用。${PLAIN}"
+    }
 }
 
 ensure_hy2_cert() {
@@ -503,7 +562,6 @@ prompt_hy2_port_mode() {
     fi
 }
 
-# NAT 傻瓜式一键部署（单端口默认 UDP 55555，TCP 55556，其余默认最优）
 nat_quick_install() {
     clear
     echo -e "${BLUE}================================================================${PLAIN}"
