@@ -2,8 +2,7 @@
 # ==============================================================================
 # Sing-box (VLESS-Reality + Hysteria2) 二合一全功能一键管理脚本
 # 支持系统: Alpine Linux (OpenRC) / Debian / Ubuntu (systemd)
-# 新增: NAT 傻瓜式一键部署 (默认单端口 UDP 55555 + TCP 55556，其余默认最优)
-# 优化: 自动检测并安装 qrencode、Alpine gcompat/musl 兼容修复、强化依赖校验
+# 特性: NAT 傻瓜式一键部署、检测到公网 IPv6 时优先使用、自动装 qrencode 与 Alpine 兼容
 # ==============================================================================
 
 RED="\033[31m"
@@ -529,6 +528,24 @@ service_is_active() {
 detect_public_ips() {
     SERVER_IP4=$(curl -s4m8 ip.sb 2>/dev/null || curl -s4m8 ifconfig.me 2>/dev/null || true)
     SERVER_IP6=$(curl -s6m8 ip.sb 2>/dev/null || curl -s6m8 ifconfig.me 2>/dev/null || true)
+
+    if [[ -z "$SERVER_IP6" ]] && command -v ip >/dev/null 2>&1; then
+        SERVER_IP6=$(ip -6 addr show scope global 2>/dev/null | awk '/inet6 / {print $2}' | cut -d/ -f1 | grep -v '^fe80:' | head -n 1 || true)
+    fi
+}
+
+select_preferred_ip_addr() {
+    local prefix="${1:-公网}"
+    if [[ -n "$SERVER_IP6" ]]; then
+        CONNECT_ADDR="$SERVER_IP6"
+        ADDR_TYPE="${prefix} IPv6 (${SERVER_IP6})"
+    elif [[ -n "$SERVER_IP4" ]]; then
+        CONNECT_ADDR="$SERVER_IP4"
+        ADDR_TYPE="${prefix} IPv4 (${SERVER_IP4})"
+    else
+        CONNECT_ADDR="127.0.0.1"
+        ADDR_TYPE="未检测到公网 IP (请稍后在修改参数中设置)"
+    fi
 }
 
 choose_connect_addr() {
@@ -536,24 +553,17 @@ choose_connect_addr() {
 
     echo -e "  检测到公网 IPv4 : ${SERVER_IP4:-无}"
     echo -e "  检测到公网 IPv6 : ${SERVER_IP6:-无}"
-    read -p "  是否使用自定义域名作为节点连接地址? (留空则使用 IP) [默认: 留空]: " CUSTOM_DOMAIN
+    read -p "  是否使用自定义域名作为节点连接地址? (留空则自动优先使用 IPv6) [默认: 留空]: " CUSTOM_DOMAIN
 
     if [[ -n "$CUSTOM_DOMAIN" ]]; then
         CONNECT_ADDR="$CUSTOM_DOMAIN"
         ADDR_TYPE="域名 (${CUSTOM_DOMAIN})"
     else
+        select_preferred_ip_addr "公网"
         if [[ -n "$SERVER_IP6" ]]; then
-            read -p "  检测到 IPv6，节点连接地址是否优先使用 IPv6? [y/N, 默认 N(使用IPv4)]: " USE_IPV6
-            if [[ "$USE_IPV6" =~ ^[Yy]$ ]]; then
-                CONNECT_ADDR="$SERVER_IP6"
-                ADDR_TYPE="IPv6 (${SERVER_IP6})"
-            else
-                CONNECT_ADDR="${SERVER_IP4:-$SERVER_IP6}"
-                ADDR_TYPE="IPv4 (${CONNECT_ADDR})"
-            fi
-        else
-            CONNECT_ADDR="$SERVER_IP4"
-            ADDR_TYPE="IPv4 (${CONNECT_ADDR})"
+            echo -e "  ${GREEN}[信息] 检测到公网 IPv6，已自动优先选择 IPv6 连接地址: ${SERVER_IP6}${PLAIN}"
+        elif [[ -n "$SERVER_IP4" ]]; then
+            echo -e "  ${BLUE}[信息] 未检测到公网 IPv6，已自动使用 IPv4 连接地址: ${SERVER_IP4}${PLAIN}"
         fi
     fi
 }
@@ -610,16 +620,7 @@ nat_quick_install() {
 
     DEPLOY_MODE="nat"
     CUSTOM_DOMAIN=""
-    if [[ -n "$SERVER_IP4" ]]; then
-        CONNECT_ADDR="$SERVER_IP4"
-        ADDR_TYPE="NAT 公网 IPv4 (${SERVER_IP4})"
-    elif [[ -n "$SERVER_IP6" ]]; then
-        CONNECT_ADDR="$SERVER_IP6"
-        ADDR_TYPE="NAT 公网 IPv6 (${SERVER_IP6})"
-    else
-        CONNECT_ADDR="127.0.0.1"
-        ADDR_TYPE="未检测到公网 IP (请稍后在修改参数中设置)"
-    fi
+    select_preferred_ip_addr "NAT 公网"
 
     VLESS_PORT="$NAT_DEFAULT_VLESS_PORT"
     VLESS_SNI="$DEFAULT_VLESS_SNI"
@@ -666,7 +667,7 @@ interactive_install() {
 
     DEPLOY_MODE="standard"
 
-    echo -e "\n${YELLOW}--- 第一步：连接地址选择 (域名 / IPv4 / 可选 IPv6) ---${PLAIN}"
+    echo -e "\n${YELLOW}--- 第一步：连接地址选择 (域名 / 优先 IPv6 / 回退 IPv4) ---${PLAIN}"
     choose_connect_addr
 
     echo -e "\n${YELLOW}--- 第二步：配置 VLESS Reality (TCP) ---${PLAIN}"
