@@ -2,7 +2,7 @@
 # ==============================================================================
 # Sing-box (VLESS-Reality + Hysteria2) 二合一全功能一键管理脚本
 # 支持系统: Alpine Linux (OpenRC) / Debian / Ubuntu (systemd)
-# 特性: NAT 傻瓜式一键部署、检测到公网 IPv6 时优先使用、自动装 qrencode 与 Alpine 兼容
+# 特性: NAT 傻瓜式一键部署、检测到公网 IPv6 时优先使用、Hy2 主端口纳入跳跃区间、自动装 qrencode 与 Alpine 兼容
 # ==============================================================================
 
 RED="\033[31m"
@@ -20,8 +20,8 @@ OPENRC_FILE="/etc/init.d/sing-box"
 SHORTCUT_BIN="/usr/local/bin/sb"
 ALT_SHORTCUT_BIN="/usr/local/bin/hy2v"
 
-# 默认优化参数
-DEFAULT_HY2_PORT=8443
+# 默认优化参数（Hy2 默认主端口 24443，位于 20000-30000 跳跃区间内）
+DEFAULT_HY2_PORT=24443
 DEFAULT_HY2_SNI="bing.com"
 DEFAULT_VLESS_PORT=443
 DEFAULT_VLESS_SNI="www.microsoft.com"
@@ -276,7 +276,7 @@ setup_port_hopping() {
     fi
 
     command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
-    echo -e "${GREEN}[成功] Hy2 已启用 UDP 端口跳跃 (${hop_start}-${hop_end} -> ${hy2_port})，网卡: ${iface}${PLAIN}"
+    echo -e "${GREEN}[成功] Hy2 已启用 UDP 端口跳跃 (${hop_start}-${hop_end} -> 主端口 ${hy2_port})，网卡: ${iface}${PLAIN}"
 }
 
 apply_hy2_port_mode() {
@@ -571,7 +571,7 @@ choose_connect_addr() {
 prompt_hy2_port_mode() {
     local default_mode=${1:-hopping}
     echo -e "  请选择 Hysteria 2 端口模式:"
-    echo -e "    1) 默认优化端口跳跃 (主端口 ${DEFAULT_HY2_PORT} + 跳跃 ${DEFAULT_HOP_START}-${DEFAULT_HOP_END})"
+    echo -e "    1) 默认优化端口跳跃 (主端口 ${DEFAULT_HY2_PORT} 包含在跳跃区间 ${DEFAULT_HOP_START}-${DEFAULT_HOP_END} 内)"
     echo -e "    2) 单端口模式 (仅使用单个 UDP 端口，不开启端口跳跃)"
     if [[ "$default_mode" == "single" ]]; then
         read -p "  请输入模式 [1/2, 默认 2]: " MODE_IN
@@ -589,9 +589,18 @@ prompt_hy2_port_mode() {
         HOP_END=""
     else
         HY2_PORT_MODE="hopping"
-        HY2_PORT="$DEFAULT_HY2_PORT"
         HOP_START="$DEFAULT_HOP_START"
         HOP_END="$DEFAULT_HOP_END"
+        local suggested_port="$HY2_PORT"
+        if [[ -z "$suggested_port" || "$suggested_port" -lt "$HOP_START" || "$suggested_port" -gt "$HOP_END" ]]; then
+            suggested_port="$DEFAULT_HY2_PORT"
+        fi
+        read -p "  请输入 Hysteria 2 主端口 (建议在 ${HOP_START}-${HOP_END} 内) [默认: ${suggested_port}]: " IN_PORT
+        HY2_PORT="${IN_PORT:-$suggested_port}"
+        if [[ "$HY2_PORT" -lt "$HOP_START" || "$HY2_PORT" -gt "$HOP_END" ]]; then
+            echo -e "  ${YELLOW}[提示] 所选主端口 ${HY2_PORT} 不在 ${HOP_START}-${HOP_END} 内，已自动调整主端口为 ${DEFAULT_HY2_PORT} 以纳入跳跃区间。${PLAIN}"
+            HY2_PORT="$DEFAULT_HY2_PORT"
+        fi
     fi
 }
 
@@ -637,6 +646,7 @@ nat_quick_install() {
     HOP_END=""
 
     remove_hopping_rule "$DEFAULT_HY2_PORT" "$DEFAULT_HOP_START" "$DEFAULT_HOP_END"
+    remove_hopping_rule "8443" "$DEFAULT_HOP_START" "$DEFAULT_HOP_END"
 
     enable_bbr
     write_config_and_info
@@ -686,6 +696,7 @@ interactive_install() {
     UP_MBPS="$DEFAULT_UP_MBPS"
     DOWN_MBPS="$DEFAULT_DOWN_MBPS"
 
+    HY2_PORT="$DEFAULT_HY2_PORT"
     prompt_hy2_port_mode "hopping"
     apply_hy2_port_mode "" "" ""
     echo -e "  伪装域名 / 混淆 : ${HY2_SNI} / salamander"
@@ -732,7 +743,7 @@ modify_params() {
         if [[ "$HY2_PORT_MODE" == "single" ]]; then
             MODE_LABEL="单端口 (${HY2_PORT})"
         else
-            MODE_LABEL="端口跳跃 (${HOP_START:-$DEFAULT_HOP_START}-${HOP_END:-$DEFAULT_HOP_END} -> ${HY2_PORT})"
+            MODE_LABEL="端口跳跃 (主端口 ${HY2_PORT}, 范围 ${HOP_START:-$DEFAULT_HOP_START}-${HOP_END:-$DEFAULT_HOP_END})"
         fi
 
         echo -e "\n${BLUE}==================== 修改节点参数 ====================${PLAIN}"
@@ -826,7 +837,7 @@ show_nodes() {
 
     if [[ "$HY2_PORT_MODE" != "single" && -n "$HOP_START" && -n "$HOP_END" ]]; then
         HY2_PORT_STR="${HY2_PORT}&mport=${HOP_START}-${HOP_END}"
-        HOP_DISPLAY="${HOP_START}-${HOP_END} (端口跳跃模式)"
+        HOP_DISPLAY="${HOP_START}-${HOP_END} (主端口 ${HY2_PORT} 已包含在跳跃区间内)"
     else
         HY2_PORT_STR="${HY2_PORT}"
         HOP_DISPLAY="单端口模式 (仅 ${HY2_PORT})"
